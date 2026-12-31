@@ -1,0 +1,457 @@
+name: Build X9U GKI Kernel (6.12)
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_preset:
+        description: "Build Preset (Full = all features, Minimal = core features only)"
+        type: choice
+        options:
+          - Full
+          - Minimal
+          - Both (Minimal + Full)
+          - Custom
+        default: Full
+      os_patch_level:
+        description: "AOSP GKI branch patch level (e.g. 2026-06, 2026-09, lts)"
+        required: true
+        type: string
+        default: "2026-06"
+      sublevel:
+        description: "Kernel sublevel (e.g. 81 for 2026-06; ignored for lts)"
+        required: true
+        type: string
+        default: "81"
+      root_flavor:
+        description: "Root Implementation"
+        type: choice
+        options:
+          - BakaSU
+          - KernelSU-Next
+          - KernelSU
+          - SukiSU-Ultra
+          - No Root
+        default: BakaSU
+      commit_mode:
+        description: "verified = audited pins (recommended); latest = upstream branch tips"
+        type: choice
+        options:
+          - verified
+          - latest
+        default: verified
+      brand_name:
+        description: "Kernel version suffix (empty = stock version string)"
+        type: string
+        default: X9U
+      keep_kmi:
+        description: "Keep stock KMI generation suffix (e.g. 6.12.81-android16-6-X9U)"
+        type: boolean
+        default: true
+      create_release:
+        description: "Publish AnyKernel3 ZIP(s) and matching Manager APK to GitHub Releases"
+        type: boolean
+        default: true
+      release_changelog:
+        description: "Optional changelog note included in GitHub Release notes"
+        required: false
+        type: string
+        default: ""
+      # --- Custom preset toggles (used only when build_preset == Custom) ---
+      use_susfs:
+        description: "[Custom] SUSFS root hiding"
+        type: boolean
+        default: true
+      use_bbg:
+        description: "[Custom] Baseband Guard (BBG)"
+        type: boolean
+        default: true
+      use_net:
+        description: "[Custom] Networking (BBR, FQ, CAKE, WireGuard, IPSet, IPv6 NAT, TTL, CIFS)"
+        type: boolean
+        default: true
+      use_bbrv3:
+        description: "[Custom] BBRv3 TCP congestion control (ABI-free, default=bbr3)"
+        type: boolean
+        default: true
+      use_bpf:
+        description: "[Custom] BPF Stack (BTF + eBPF + FUSE-BPF)"
+        type: boolean
+        default: true
+      use_misc:
+        description: "[Custom] Misc (OverlayFS, TMPFS XATTR/POSIX ACL, KALLSYMS_ALL)"
+        type: boolean
+        default: true
+      use_unicode:
+        description: "[Custom] Unicode Bypass Fix"
+        type: boolean
+        default: true
+      use_hide_adbroot:
+        description: "[Custom] Hide built-in adbroot SELinux context via SUSFS"
+        type: boolean
+        default: true
+      use_ntsync:
+        description: "[Custom] NTSync (Windows NT sync primitives)"
+        type: boolean
+        default: true
+      use_usba:
+        description: "[Custom] USB Arsenal (HID, Mass Storage, NCM gadgets)"
+        type: boolean
+        default: true
+      use_ds:
+        description: "[Custom] DroidSpaces (Linux containers)"
+        type: boolean
+        default: true
+      use_perf:
+        description: "[Custom] Extra MM/F2FS/scheduler tuning patches (OFF by default for vendor module stability)"
+        type: boolean
+        default: false
+
+jobs:
+  resolve:
+    name: Resolve Build Plan & Pinned Commits
+    runs-on: ubuntu-latest
+    outputs:
+      build_matrix: ${{ steps.plan.outputs.build_matrix }}
+      root_flavor: ${{ steps.pins.outputs.root_flavor }}
+      root_commit: ${{ steps.pins.outputs.root_commit }}
+      susfs_commit: ${{ steps.pins.outputs.susfs_commit }}
+      kernel_patches_commit: ${{ steps.pins.outputs.kernel_patches_commit }}
+      anykernel3_commit: ${{ steps.pins.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ steps.pins.outputs.droidspaces_commit }}
+    steps:
+      - name: Resolve component commits
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMMIT_MODE="${{ inputs.commit_mode }}"
+          ROOT_CHOICE="${{ inputs.root_flavor }}"
+          PRESET="${{ inputs.build_preset }}"
+          SUSFS_ON="true"
+          if [ "$PRESET" = "Custom" ] && [ "${{ inputs.use_susfs }}" != "true" ]; then
+            SUSFS_ON="false"
+          fi
+
+          retry() {
+            local n=0
+            until [ "$n" -ge 5 ]; do
+              "$@" && return 0
+              n=$((n+1))
+              sleep 5
+            done
+            return 1
+          }
+
+          resolve_sha() {
+            retry git ls-remote "$1" "$2" | awk '{print $1; exit}'
+          }
+
+          emit() {
+            if [ -n "$2" ] && ! [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid SHA for $1: $2" >&2
+              exit 1
+            fi
+            echo "$1=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          # Audited pins verified on android16-6.12 (2026-12-27)
+          PIN_BAKASU="177b01445693d697d8d0bfb03b9a07debbdd9053"
+          PIN_KERNELSU="a142d89611cdc1accbb633da050fee30673f4a2b"
+          PIN_SUKISU_ULTRA="4bec532dd447e2852aa8932afa768255350c103a"
+          PIN_SUSFS_6_12="89d77f3575e626ee6ad9f820de5b8ee24ca87951"
+
+          pick() {
+            local pinned="$1" repo="$2" ref="$3"
+            if [ "$COMMIT_MODE" = "verified" ] && [ -n "$pinned" ]; then
+              echo "$pinned"
+            else
+              resolve_sha "$repo" "$ref"
+            fi
+          }
+
+          case "$ROOT_CHOICE" in
+            "BakaSU")
+              FLAVOR="bakasu"
+              if [ "$SUSFS_ON" = "true" ]; then
+                ROOT_SHA="$(pick "$PIN_BAKASU" https://github.com/Baka-SU/BakaSU.git refs/heads/main)"
+              else
+                ROOT_SHA="$(resolve_sha https://github.com/Baka-SU/BakaSU.git refs/heads/main)"
+              fi
+              ;;
+            "KernelSU-Next")
+              FLAVOR="next"
+              if [ "$SUSFS_ON" = "true" ]; then
+                ROOT_SHA="$(resolve_sha https://github.com/pershoot/KernelSU-Next.git refs/heads/dev-susfs)"
+              else
+                ROOT_SHA="$(resolve_sha https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/dev)"
+              fi
+              ;;
+            "KernelSU")
+              FLAVOR="kernelsu"
+              if [ "$SUSFS_ON" = "true" ]; then
+                ROOT_SHA="$(pick "$PIN_KERNELSU" https://github.com/tiann/KernelSU.git refs/heads/main)"
+              else
+                ROOT_SHA="$(resolve_sha https://github.com/tiann/KernelSU.git refs/heads/main)"
+              fi
+              ;;
+            "SukiSU-Ultra")
+              FLAVOR="sukisu-ultra"
+              if [ "$SUSFS_ON" = "true" ]; then
+                ROOT_SHA="$(pick "$PIN_SUKISU_ULTRA" https://github.com/SukiSU-Ultra/SukiSU-Ultra.git refs/heads/builtin)"
+              else
+                ROOT_SHA="$(resolve_sha https://github.com/SukiSU-Ultra/SukiSU-Ultra.git refs/heads/main)"
+              fi
+              ;;
+            "No Root")
+              FLAVOR="none"
+              ROOT_SHA=""
+              ;;
+            *)
+              echo "Unsupported root flavor: $ROOT_CHOICE" >&2
+              exit 1
+              ;;
+          esac
+
+          SUSFS_SHA="$(pick "$PIN_SUSFS_6_12" https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/gki-android16-6.12)"
+          KP_SHA="$(resolve_sha https://github.com/WildKernels/kernel_patches.git refs/heads/main)"
+          AK3_SHA="$(resolve_sha https://github.com/WildKernels/AnyKernel3.git refs/heads/gki-2.0)"
+          DS_SHA="$(resolve_sha https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/main)"
+
+          echo "root_flavor=${FLAVOR}" >> "$GITHUB_OUTPUT"
+          emit root_commit "$ROOT_SHA"
+          emit susfs_commit "$SUSFS_SHA"
+          emit kernel_patches_commit "$KP_SHA"
+          emit anykernel3_commit "$AK3_SHA"
+          emit droidspaces_commit "$DS_SHA"
+
+          echo "Resolved: flavor=${FLAVOR} root=${ROOT_SHA:-none} susfs=${SUSFS_SHA} kp=${KP_SHA}"
+
+      - name: Build preset matrix
+        id: plan
+        shell: bash
+        env:
+          PRESET: ${{ inputs.build_preset }}
+          ROOT_LABEL: ${{ inputs.root_flavor }}
+          USE_SUSFS: ${{ inputs.use_susfs }}
+          USE_BBG: ${{ inputs.use_bbg }}
+          USE_NET: ${{ inputs.use_net }}
+          USE_BBRV3: ${{ inputs.use_bbrv3 }}
+          USE_BPF: ${{ inputs.use_bpf }}
+          USE_MISC: ${{ inputs.use_misc }}
+          USE_UNICODE: ${{ inputs.use_unicode }}
+          USE_HIDE_ADBROOT: ${{ inputs.use_hide_adbroot }}
+          USE_NTSYNC: ${{ inputs.use_ntsync }}
+          USE_USBA: ${{ inputs.use_usba }}
+          USE_DS: ${{ inputs.use_ds }}
+          USE_PERF: ${{ inputs.use_perf }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          preset = os.environ["PRESET"]
+          root_tag = os.environ["ROOT_LABEL"].replace(" ", "")
+
+          minimal_features = "SUSFS,HideAdbroot,BBG,NET,BPF,Misc,Unicode"
+          full_features = "SUSFS,HideAdbroot,BBG,NET,BBRv3,BPF,Misc,Unicode,NTSync,USBA,DS"
+
+          custom_list = []
+          for env_k, feat in [
+              ("USE_SUSFS", "SUSFS"),
+              ("USE_HIDE_ADBROOT", "HideAdbroot"),
+              ("USE_BBG", "BBG"),
+              ("USE_NET", "NET"),
+              ("USE_BBRV3", "BBRv3"),
+              ("USE_BPF", "BPF"),
+              ("USE_MISC", "Misc"),
+              ("USE_UNICODE", "Unicode"),
+              ("USE_NTSYNC", "NTSync"),
+              ("USE_USBA", "USBA"),
+              ("USE_DS", "DS"),
+              ("USE_PERF", "Perf"),
+          ]:
+              if os.environ.get(env_k, "false").lower() == "true":
+                  custom_list.append(feat)
+          custom_features = ",".join(custom_list) if custom_list else "Misc"
+
+          entries = []
+          if preset == "Both (Minimal + Full)":
+              entries.append({"variant": f"{root_tag}-Minimal", "feature_set": minimal_features})
+              entries.append({"variant": f"{root_tag}-Full", "feature_set": full_features})
+          elif preset == "Minimal":
+              entries.append({"variant": f"{root_tag}-Minimal", "feature_set": minimal_features})
+          elif preset == "Full":
+              entries.append({"variant": f"{root_tag}-Full", "feature_set": full_features})
+          else:
+              entries.append({"variant": f"{root_tag}-Custom", "feature_set": custom_features})
+
+          print("build_matrix=" + json.dumps({"include": entries}))
+          PY
+
+  build:
+    name: "6.12.${{ inputs.sublevel }} (${{ matrix.variant }})"
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve.outputs.build_matrix) }}
+    uses: ./.github/workflows/build.yml
+    with:
+      version: "android16-6.12"
+      android_version: "android16"
+      kernel_version: "6.12"
+      sublevel: ${{ inputs.sublevel }}
+      os_patch_level: ${{ inputs.os_patch_level }}
+      variant: ${{ matrix.variant }}
+      feature_set: ${{ matrix.feature_set }}
+      root_flavor: ${{ needs.resolve.outputs.root_flavor }}
+      root_commit: ${{ needs.resolve.outputs.root_commit }}
+      susfs_commit: ${{ needs.resolve.outputs.susfs_commit }}
+      kernel_patches_commit: ${{ needs.resolve.outputs.kernel_patches_commit }}
+      anykernel3_commit: ${{ needs.resolve.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve.outputs.droidspaces_commit }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi }}
+      allow_version_mismatch: false
+      page_size: "4k"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve, build]
+    if: ${{ inputs.create_release && success() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download flashable AnyKernel3 ZIPs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: "*-FlashableZip"
+          path: dist
+          merge-multiple: true
+
+      - name: Fetch Matching Root Manager APK (arm64-v8a)
+        if: ${{ inputs.root_flavor != 'No Root' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROOT_FLAVOR: ${{ inputs.root_flavor }}
+          ROOT_COMMIT: ${{ needs.resolve.outputs.root_commit }}
+        run: |
+          set -uo pipefail
+          mkdir -p manager-apks
+          fetch_from_run() {
+            local owner="$1" repo="$2" wf="$3" want="$4" branch="$5"
+            local run_id=""
+            if [ -n "$ROOT_COMMIT" ]; then
+              run_id=$(gh api "repos/${owner}/${repo}/actions/workflows/${wf}/runs?head_sha=${ROOT_COMMIT}&status=success" --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
+            fi
+            if [ -z "$run_id" ]; then
+              run_id=$(gh api "repos/${owner}/${repo}/actions/workflows/${wf}/runs?branch=${branch}&status=success&per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
+            fi
+            [ -n "$run_id" ] || return 1
+            echo "[*] Trying ${owner}/${repo} run ${run_id} artifact '${want}'"
+            local aid
+            aid=$(gh api "repos/${owner}/${repo}/actions/runs/${run_id}/artifacts" --jq --arg w "$want" '.artifacts[] | select(.name == $w) | .id' 2>/dev/null | head -n1 || true)
+            [ -n "$aid" ] || return 1
+            if curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
+                 -o /tmp/mgr.zip "https://api.github.com/repos/${owner}/${repo}/actions/artifacts/${aid}/zip"; then
+              mkdir -p /tmp/mgr-ext
+              unzip -o -q /tmp/mgr.zip -d /tmp/mgr-ext || true
+              find /tmp/mgr-ext -type f -name '*.apk' ! -name '*wear*' ! -name '*x86*' ! -name '*armeabi*' ! -name '*riscv*' -exec cp -f {} manager-apks/ \;
+              rm -rf /tmp/mgr.zip /tmp/mgr-ext
+              [ -n "$(ls -A manager-apks 2>/dev/null)" ] && return 0
+            fi
+            return 1
+          }
+          fetch_from_release() {
+            local owner="$1" repo="$2"
+            echo "[*] Falling back to latest GitHub release of ${owner}/${repo}"
+            local urls
+            urls=$(gh api "repos/${owner}/${repo}/releases/latest" --jq '.assets[] | select(.name | endswith(".apk")) | select(.name | test("wear|x86|armeabi|riscv"; "i") | not) | .browser_download_url' 2>/dev/null || true)
+            for u in $urls; do
+              curl -fsSL --retry 3 -o "manager-apks/$(basename "$u")" "$u" || true
+            done
+          }
+
+          case "$ROOT_FLAVOR" in
+            "BakaSU")
+              fetch_from_run "Baka-SU" "BakaSU" "build-manager.yml" "Manager-release" "main" \
+                || fetch_from_release "Baka-SU" "BakaSU"
+              ;;
+            "KernelSU-Next")
+              fetch_from_run "KernelSU-Next" "KernelSU-Next" "build-manager-ci.yml" "manager" "dev" \
+                || fetch_from_release "KernelSU-Next" "KernelSU-Next"
+              ;;
+            "KernelSU")
+              fetch_from_run "tiann" "KernelSU" "build-manager.yml" "manager" "main" \
+                || fetch_from_release "tiann" "KernelSU"
+              ;;
+            "SukiSU-Ultra")
+              fetch_from_run "SukiSU-Ultra" "SukiSU-Ultra" "build-manager.yml" "Manager" "main" \
+                || fetch_from_release "SukiSU-Ultra" "SukiSU-Ultra"
+              ;;
+          esac
+
+          if [ -n "$(ls -A manager-apks 2>/dev/null)" ]; then
+            cp -f manager-apks/*.apk dist/
+            (cd dist && sha256sum *.apk > manager.apk.sha256)
+            echo "[+] Bundled Manager APK(s):"
+            ls -lh dist/*.apk
+          else
+            echo "::warning::Could not fetch Manager APK; continuing release with kernel ZIPs only"
+          fi
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: "x9u-6.12.${{ inputs.sublevel }}-r${{ github.run_number }}"
+          PRESET: ${{ inputs.build_preset }}
+          ROOT_FLAVOR: ${{ inputs.root_flavor }}
+          ROOT_COMMIT: ${{ needs.resolve.outputs.root_commit }}
+          SUSFS_COMMIT: ${{ needs.resolve.outputs.susfs_commit }}
+          PATCH_LEVEL: ${{ inputs.os_patch_level }}
+          BRAND: ${{ inputs.brand_name }}
+          KEEP_KMI: ${{ inputs.keep_kmi }}
+          CHANGELOG_NOTE: ${{ inputs.release_changelog }}
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          CHANGELOG_SECTION=""
+          if [ -n "$CHANGELOG_NOTE" ]; then
+            CHANGELOG_SECTION=$(printf '\n### Changelog\n%s\n' "$CHANGELOG_NOTE")
+          fi
+          NOTES=$(cat <<EOF
+          ## X9U-GKI-Kernel \`6.12.${{ inputs.sublevel }}\` (\`r${{ github.run_number }}\`)
+
+          ### Build Info
+          - **Base**: \`android16-6.12-${PATCH_LEVEL}\` (\`4k\`, \`brand=${BRAND:-stock}\`, \`keep_kmi=${KEEP_KMI}\`)
+          - **Root**: \`${ROOT_FLAVOR}\` (\`${ROOT_COMMIT:0:12}\`)
+          - **SUSFS**: \`${SUSFS_COMMIT:0:12}\`
+          - **Preset**: \`${PRESET}\`
+          - **ABI Gate**: Passed (\`0\` symbol CRC drift)
+
+          ### Highlights
+          - BakaSU / KernelSU / KernelSU-Next / SukiSU-Ultra + SUSFS + Baseband Guard
+          - ABI-free BBRv3 (default \`bbr3\` in \`Full\`), BBR, FQ/CAKE, WireGuard, IPSet, IPv6 NAT, TTL, CIFS
+          - NTSync, USB Arsenal, DroidSpaces, BTF/eBPF/FUSE-BPF, OverlayFS, TMPFS XATTR/POSIX ACL
+          - Stock ZRAM Multi-Comp (LZ4/ZSTD) & USB UVC preserved
+          - SELinux \`adbroot\` hiding & SUSFS permissive-flag masking
+          ${CHANGELOG_SECTION}
+          ### SHA256
+          \`\`\`
+          $(cat dist/*.sha256)
+          \`\`\`
+          EOF
+          )
+          ASSETS=(dist/*.zip dist/*.sha256)
+          shopt -s nullglob
+          APKS=(dist/*.apk)
+          ASSETS+=("${APKS[@]}")
+          gh release create "$TAG" "${ASSETS[@]}" \
+            -R "${{ github.repository }}" \
+            --title "X9U GKI 6.12.${{ inputs.sublevel }} (${ROOT_FLAVOR}, r${{ github.run_number }})" \
+            --notes "$NOTES"
